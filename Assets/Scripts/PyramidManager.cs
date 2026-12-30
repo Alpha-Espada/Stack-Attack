@@ -30,11 +30,49 @@ public class PyramidManager : MonoBehaviour
     // The cups currently forming the best pyramid (null = missing)
     public readonly Cup[] pyramid = new Cup[6];
 
-    // Points that would bank if the buzzer went now (33 per bottom cup, 100 per middle cup, 300 for the top)
+    // Points that would bank if the buzzer went now: cup points (33 / 100 / 300) + their speed bonuses
     public int BankableScore { get; private set; }
+    // The speed-bonus part of BankableScore
+    public int BankableBonus { get; private set; }
+
+    // What the last cleared pyramid was worth (read these in OnPyramidComplete)
+    public int LastClearScore { get; private set; }
+    public int LastClearBonus { get; private set; }
 
     // Fired once when all 6 cups have stood for standTimeToClear seconds
     public event Action OnPyramidComplete;
+    // Fired when a cup starts counting (turns green)
+    public event Action<Cup> OnCupCounted;
+    // Fired when a row fills: 0 = bottom, 1 = middle, 2 = top
+    public event Action<int> OnRowComplete;
+
+    // Fired when a cup earns a speed bonus: (cup, bonus, label)
+    public event Action<Cup, int, string> OnSpeedBonus;
+
+    [Serializable]
+    public struct SpeedTier
+    {
+        public float maxSeconds;   // the cup must count within this many seconds of the previous one
+        public int bonus;
+        public string label;
+    }
+
+    [Header("Speed bonus (time since the previous cup counted)")]
+    [Tooltip("Checked top to bottom; the first tier the gap fits wins. Slower than the last tier = no bonus.")]
+    public SpeedTier[] speedTiers =
+    {
+        new SpeedTier { maxSeconds = 1f, bonus = 200, label = "LIGHTNING!" },
+        new SpeedTier { maxSeconds = 2f, bonus = 100, label = "BLAZING!" },
+        new SpeedTier { maxSeconds = 3f, bonus = 50,  label = "QUICK!" },
+        new SpeedTier { maxSeconds = 4f, bonus = 25,  label = "NICE" },
+    };
+    [Tooltip("A cup only earns a speed bonus if it counts within this many seconds of the FIRST time it was dropped. " +
+             "Re-grabbing, staging cups off to the side, nesting, or pushing cups into place all miss out.")]
+    public float firstDropWindow = 1.5f;
+    float lastPlaceTime;
+
+    // GameManager calls this at GO; a clear calls it too, so the first cup of each pyramid is timed fairly
+    public void ResetSpeedClock() => lastPlaceTime = Time.time;
 
     readonly List<Cup> onTable = new List<Cup>();
     readonly HashSet<Cup> used = new HashSet<Cup>();
@@ -47,7 +85,10 @@ public class PyramidManager : MonoBehaviour
     void FixedUpdate()
     {
         FindBestPyramid();
-        BankableScore = Score(pyramid);
+        AwardSpeedBonuses();
+        FireFeedbackEvents();
+        BankableBonus = Bonus(pyramid);
+        BankableScore = Score(pyramid) + BankableBonus;
         UpdateHighlights();
         LogScoreChange();
         CheckComplete();
@@ -147,6 +188,86 @@ public class PyramidManager : MonoBehaviour
         l3 = p[5] ? 1 : 0;
     }
 
+    // ---------- Feedback events (sounds) ----------
+
+    readonly HashSet<Cup> countedLastStep = new HashSet<Cup>();
+    readonly Dictionary<Cup, float> lastCountedEvent = new Dictionary<Cup, float>();
+    readonly bool[] rowWasFull = new bool[3];
+    readonly float[] lastRowEvent = { -9f, -9f, -9f };
+    const float eventCooldown = 0.4f;   // stops jitter from re-triggering the same sound
+
+    void FireFeedbackEvents()
+    {
+        foreach (var c in pyramid)
+        {
+            if (c == null || countedLastStep.Contains(c)) continue;
+            if (lastCountedEvent.TryGetValue(c, out float t) && Time.time - t < eventCooldown) continue;
+            lastCountedEvent[c] = Time.time;
+            OnCupCounted?.Invoke(c);
+        }
+        countedLastStep.Clear();
+        foreach (var c in pyramid) if (c != null) countedLastStep.Add(c);
+
+        bool bottom = pyramid[0] && pyramid[1] && pyramid[2];
+        bool middle = pyramid[3] && pyramid[4];
+        bool top = pyramid[5];
+        CheckRow(0, bottom);
+        CheckRow(1, middle);
+        CheckRow(2, top);
+    }
+
+    void CheckRow(int row, bool full)
+    {
+        if (full && !rowWasFull[row] && Time.time - lastRowEvent[row] >= eventCooldown)
+        {
+            lastRowEvent[row] = Time.time;
+            OnRowComplete?.Invoke(row);
+        }
+        rowWasFull[row] = full;
+    }
+
+    static int Bonus(Cup[] p)
+    {
+        int b = 0;
+        foreach (var c in p) if (c != null) b += c.SpeedBonus;
+        return b;
+    }
+
+    // A cup counting for the first time gets a bonus based on how soon it came after the previous one
+    void AwardSpeedBonuses()
+    {
+        if (GameManager.Instance != null && GameManager.Instance.CurrentState != GameManager.State.Playing) return;
+
+        foreach (var c in pyramid)
+        {
+            if (c == null || c.HasBeenPlaced) continue;
+            c.HasBeenPlaced = true;
+
+            float gap = Time.time - lastPlaceTime;
+            lastPlaceTime = Time.time;
+
+            // Anti-farming: the bonus is only for a clean first drop that counts right away
+            bool cleanDrop = c.DropCount == 1 && Time.time - c.FirstDropTime <= firstDropWindow;
+
+            string label = null;
+            if (cleanDrop)
+            {
+                foreach (var tier in speedTiers)
+                {
+                    if (gap > tier.maxSeconds) continue;
+                    c.SpeedBonus = tier.bonus;
+                    label = tier.label;
+                    break;
+                }
+            }
+
+            Debug.Log($"{c.name} counted {gap:F2}s after the previous cup: +{c.SpeedBonus} speed bonus" +
+                      (cleanDrop ? "" : $" (no bonus: not a clean first drop)"));
+            if (c.SpeedBonus > 0) OnSpeedBonus?.Invoke(c, c.SpeedBonus, label);
+        }
+    }
+
+    // Cup points only (no speed bonus)
     public int FullScore => 3 * level1Points + 2 * level2Points + level3Points;
 
     // Every cup that currently scores lights up
@@ -167,7 +288,7 @@ public class PyramidManager : MonoBehaviour
         Debug.Log($"Level 1: {l1} x {level1Points} = {l1 * level1Points} | " +
                   $"Level 2: {l2} x {level2Points} = {l2 * level2Points} | " +
                   $"Level 3: {l3} x {level3Points} = {l3 * level3Points} | " +
-                  $"Total: {BankableScore}");
+                  $"Speed bonus: {BankableBonus} | Total: {BankableScore}");
     }
 
     void CheckComplete()
@@ -187,12 +308,16 @@ public class PyramidManager : MonoBehaviour
         if (fullTimer >= standTimeToClear)
         {
             firedForThisPyramid = true;
-            Debug.Log($"Pyramid complete! +{FullScore}");
+            LastClearScore = BankableScore;
+            LastClearBonus = BankableBonus;
+            Debug.Log($"Pyramid complete! +{LastClearScore} ({FullScore} + {LastClearBonus} speed bonus)");
             OnPyramidComplete?.Invoke();
 
             // Those cups are banked and blown away: stop counting them as standing
             Array.Clear(pyramid, 0, 6);
             BankableScore = 0;
+            BankableBonus = 0;
+            ResetSpeedClock();
         }
     }
 
@@ -204,7 +329,7 @@ public class PyramidManager : MonoBehaviour
     void OnGUI()
     {
         if (!showDebug) return;
-        string s = $"Score now: {BankableScore}\nPyramid: ";
+        string s = $"Score now: {BankableScore} (speed bonus {BankableBonus}, last cup {Time.time - lastPlaceTime:F1}s ago)\nPyramid: ";
         for (int i = 0; i < 6; i++) s += pyramid[i] ? "[X]" : "[ ]";
         s += $"\nFull for: {fullTimer:F2}s / {standTimeToClear}s";
         foreach (var c in Cup.All)

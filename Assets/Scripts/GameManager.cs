@@ -8,7 +8,7 @@ using UnityEngine.SceneManagement;
 // Runs one round: 3-2-1 countdown -> 20s of play -> buzzer -> results. Space restarts.
 public class GameManager : MonoBehaviour
 {
-    public enum State { Countdown, Playing, Buzzer, Results }
+    public enum State { Title, Countdown, Playing, Buzzer, Results }
 
     public static GameManager Instance { get; private set; }
 
@@ -45,7 +45,52 @@ public class GameManager : MonoBehaviour
     float stateTimer;
     int totalScore;
     int pyramidsCleared;
-    static int bestScore; // survives restarts for this play session
+    static int bestScore;                   // loaded from / saved to PlayerPrefs, so it survives closing the game
+    const string BestScoreKey = "StackAttack.BestScore";
+    static bool skipTitle;                  // Space / restart button go straight to the countdown
+
+    // Read by Feedback for the countdown beeps and the ticking clock
+    public float TimeLeft => timeLeft;
+    public float CountdownLeft => CurrentState == State.Countdown ? stateTimer : 0f;
+
+    [Header("Text overlay")]
+    [Tooltip("Dark panel behind the centre text on the title, results and pause screens. Left empty = created automatically.")]
+    public Image textOverlay;
+    public Color textOverlayColor = new Color(0f, 0f, 0f, 0.92f);
+
+    [Header("Title screen")]
+    public string titleHeading = "STACK ATTACK";
+    [Tooltip("Each entry is one bullet point.")]
+    public string[] howToPlay =
+    {
+        "Drag cups with the mouse",
+        "Rotate the held cup with A and S",
+        "Build 3-2-1 pyramids before time runs out",
+        "Quick, clean drops earn speed bonuses",
+    };
+    public string startPrompt = "Click or press SPACE to start";
+    [Range(50, 100)] public int listSizePercent = 80;   // bullets a bit smaller than the heading
+    public enum ListAlign { Left, Center, Right }
+    public ListAlign bulletAlign = ListAlign.Left;
+    [Tooltip("Gap between the bullets and the edge they are aligned to, as a % of the text box width.")]
+    [Range(0, 40)] public int listEdgeMargin = 5;
+
+    string BuildTitleText()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(titleHeading).Append("\n\n");
+        string align = bulletAlign.ToString().ToLower();
+        string margin = bulletAlign == ListAlign.Right ? $"<margin-right={listEdgeMargin}%>"
+                      : bulletAlign == ListAlign.Left  ? $"<margin-left={listEdgeMargin}%>"
+                      : "<margin=0%>";
+        sb.Append($"<size={listSizePercent}%><align={align}>{margin}");
+        // <nobr> keeps each bullet on one line instead of wrapping
+        foreach (var line in howToPlay) sb.Append("<nobr>\u2022 ").Append(line).Append("</nobr>\n");
+        sb.Append("</margin></align></size>\n");
+        sb.Append(startPrompt);
+        if (bestScore > 0) sb.Append($"\n\nBest: {bestScore}");
+        return sb.ToString();
+    }
 
     [Header("Wind clear")]
     public Vector2 windVelocityMin = new Vector2(14f, 4f);
@@ -53,13 +98,16 @@ public class GameManager : MonoBehaviour
     public float windSpinMax = 720f;       // degrees per second, random direction
     public float blownCupLifetime = 2f;    // seconds before a blown cup is deleted
 
-    [Header("Score pop-up")]
-    public TMP_Text popupText;             // e.g. "+599", floats up and fades
+    [Header("Score pop-ups")]
+    public TMP_Text popupText;             // pyramid clear, e.g. "+749", floats up and fades
+    [Tooltip("Optional smaller text for speed bonuses, e.g. \"QUICK! +50\".")]
+    public TMP_Text bonusPopupText;
     public float popupDuration = 0.9f;
     public float popupRise = 120f;         // pixels
 
-    float popupTimer;
-    Vector3 popupStart;
+    float popupTimer, bonusTimer;
+    Vector3 popupStart, bonusStart;
+    int totalBonus;
 
     void Awake() => Instance = this;
     void OnDestroy() { if (Instance == this) Instance = null; Time.timeScale = 1f; }
@@ -67,12 +115,24 @@ public class GameManager : MonoBehaviour
     void Start()
     {
         if (popupText != null) popupText.text = "";
+        if (bonusPopupText != null) bonusPopupText.text = "";
 
-        if (pyramid != null) pyramid.OnPyramidComplete += HandlePyramidComplete;
+        if (pyramid != null)
+        {
+            pyramid.OnPyramidComplete += HandlePyramidComplete;
+            pyramid.OnSpeedBonus += HandleSpeedBonus;
+        }
 
-        CurrentState = State.Countdown;
-        stateTimer = countdownTime;
+        CreateOverlayIfMissing();
+        bestScore = PlayerPrefs.GetInt(BestScoreKey, 0);
         timeLeft = roundTime;
+
+        if (skipTitle) StartCountdown();
+        else
+        {
+            CurrentState = State.Title;
+            centerText.text = BuildTitleText();
+        }
         UpdateHud();
     }
 
@@ -84,10 +144,16 @@ public class GameManager : MonoBehaviour
         {
             if (kb.pKey.wasPressedThisFrame || kb.escapeKey.wasPressedThisFrame) TogglePause();
         }
+        UpdateOverlay();
         if (IsPaused) return;
 
         switch (CurrentState)
         {
+            case State.Title:
+                bool click = Mouse.current != null && Mouse.current.leftButton.wasPressedThisFrame;
+                if ((kb != null && kb.spaceKey.wasPressedThisFrame) || click) StartCountdown();
+                break;
+
             case State.Countdown:
                 stateTimer -= Time.deltaTime;
                 centerText.text = Mathf.CeilToInt(stateTimer).ToString();
@@ -95,6 +161,7 @@ public class GameManager : MonoBehaviour
                 {
                     CurrentState = State.Playing;
                     stateTimer = goDisplayTime;
+                    if (pyramid != null) pyramid.ResetSpeedClock();   // first cup is timed from GO
                     centerText.text = "GO!";
                 }
                 break;
@@ -128,25 +195,81 @@ public class GameManager : MonoBehaviour
                 break;
         }
 
-        AnimatePopup();
+        AnimatePopups();
         UpdateHud();
     }
 
-    void AnimatePopup()
+    // Full-screen dark panel placed just behind the centre text, so the text reads clearly over the game
+    void CreateOverlayIfMissing()
     {
-        if (popupText == null || popupTimer <= 0f) return;
-        popupTimer -= Time.deltaTime;
-        float t = 1f - Mathf.Clamp01(popupTimer / popupDuration);      // 0 -> 1
-        popupText.rectTransform.position = popupStart + Vector3.up * popupRise * t;
-        var col = popupText.color; col.a = 1f - t * t; popupText.color = col;
-        if (popupTimer <= 0f) popupText.text = "";
+        if (textOverlay != null || centerText == null || centerText.canvas == null) return;
+
+        Transform canvas = centerText.canvas.transform;
+        Transform holder = centerText.transform;
+        while (holder.parent != null && holder.parent != canvas) holder = holder.parent;
+
+        var go = new GameObject("TextOverlay", typeof(RectTransform), typeof(Image));
+        var rt = (RectTransform)go.transform;
+        rt.SetParent(canvas, false);
+        rt.anchorMin = Vector2.zero;
+        rt.anchorMax = Vector2.one;
+        rt.offsetMin = rt.offsetMax = Vector2.zero;
+        rt.SetSiblingIndex(holder.GetSiblingIndex());   // drawn just before (behind) the text
+
+        textOverlay = go.GetComponent<Image>();
+        textOverlay.raycastTarget = false;              // never blocks the pause / restart buttons
+    }
+
+    void UpdateOverlay()
+    {
+        if (textOverlay == null) return;
+        textOverlay.color = textOverlayColor;
+        bool show = CurrentState == State.Title || CurrentState == State.Results || IsPaused;
+        if (textOverlay.gameObject.activeSelf != show) textOverlay.gameObject.SetActive(show);
+    }
+
+    void StartCountdown()
+    {
+        CurrentState = State.Countdown;
+        stateTimer = countdownTime;
+    }
+
+    void AnimatePopups()
+    {
+        Animate(popupText, ref popupTimer, popupStart);
+        Animate(bonusPopupText, ref bonusTimer, bonusStart);
+    }
+
+    void Animate(TMP_Text text, ref float timer, Vector3 start)
+    {
+        if (text == null || timer <= 0f) return;
+        timer -= Time.deltaTime;
+        float t = 1f - Mathf.Clamp01(timer / popupDuration);      // 0 -> 1
+        text.rectTransform.position = start + Vector3.up * popupRise * t;
+        var col = text.color; col.a = 1f - t * t; text.color = col;
+        if (timer <= 0f) text.text = "";
+    }
+
+    void ShowPopup(TMP_Text text, ref float timer, ref Vector3 start, Vector3 worldPos, string message)
+    {
+        if (text == null || Camera.main == null) return;
+        start = Camera.main.WorldToScreenPoint(worldPos);
+        text.rectTransform.position = start;
+        text.text = message;
+        var col = text.color; col.a = 1f; text.color = col;
+        timer = popupDuration;
+    }
+
+    void HandleSpeedBonus(Cup cup, int bonus, string label)
+    {
+        ShowPopup(bonusPopupText, ref bonusTimer, ref bonusStart, cup.transform.position, $"{label} +{bonus}");
     }
 
     // ---------- Buttons (hook these up in each Button's On Click) ----------
 
     public void TogglePause()
     {
-        if (CurrentState == State.Results) return; // nothing to pause on the results screen
+        if (CurrentState == State.Results || CurrentState == State.Title) return; // nothing to pause there
 
         IsPaused = !IsPaused;
         Time.timeScale = IsPaused ? 0f : 1f;       // freezes physics and every timer
@@ -165,6 +288,7 @@ public class GameManager : MonoBehaviour
     public void Restart()
     {
         Time.timeScale = 1f;                       // never reload while frozen
+        skipTitle = true;                          // the title only shows on the first launch
         SceneManager.LoadScene(SceneManager.GetActiveScene().buildIndex);
     }
 
@@ -172,19 +296,15 @@ public class GameManager : MonoBehaviour
     {
         if (CurrentState != State.Playing && CurrentState != State.Buzzer) return;
 
-        totalScore += pyramid.FullScore;
+        totalScore += pyramid.LastClearScore;
+        totalBonus += pyramid.LastClearBonus;
         pyramidsCleared++;
-        Debug.Log($"Pyramid banked: +{pyramid.FullScore}  (total {totalScore})");
+        Debug.Log($"Pyramid banked: +{pyramid.LastClearScore}  (total {totalScore})");
 
         // Score pop-up where the top cup was
         Cup top = pyramid.pyramid[5];
-        if (popupText != null && top != null && Camera.main != null)
-        {
-            popupStart = Camera.main.WorldToScreenPoint(top.transform.position);
-            popupText.rectTransform.position = popupStart;
-            popupText.text = $"+{pyramid.FullScore}";
-            popupTimer = popupDuration;
-        }
+        if (top != null)
+            ShowPopup(popupText, ref popupTimer, ref popupStart, top.transform.position, $"+{pyramid.LastClearScore}");
 
         // Wind clear: blow all 6 cups off to the right
         foreach (var c in (Cup[])pyramid.pyramid.Clone())
@@ -200,7 +320,14 @@ public class GameManager : MonoBehaviour
     {
         int standing = pyramid != null ? pyramid.BankableScore : 0;
         totalScore += standing;
-        if (totalScore > bestScore) bestScore = totalScore;
+        totalBonus += pyramid != null ? pyramid.BankableBonus : 0;
+        bool newBest = totalScore > bestScore;
+        if (newBest)
+        {
+            bestScore = totalScore;
+            PlayerPrefs.SetInt(BestScoreKey, bestScore);
+            PlayerPrefs.Save();
+        }
 
         Debug.Log($"Buzzer: +{standing} from cups still standing. Final score {totalScore}");
 
@@ -209,7 +336,8 @@ public class GameManager : MonoBehaviour
             $"FINAL SCORE: {totalScore}\n" +
             $"Pyramids cleared: {pyramidsCleared}\n" +
             $"Standing at the buzzer: +{standing}\n" +
-            $"Best: {bestScore}\n\n" +
+            $"Speed bonus (included): +{totalBonus}\n" +
+            (newBest ? "NEW BEST!\n\n" : $"Best: {bestScore}\n\n") +
             "Press SPACE to play again";
     }
 
