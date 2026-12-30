@@ -19,6 +19,7 @@ public class Draggable : MonoBehaviour
 
     Camera cam;
     Rigidbody2D rb;
+    Cup cup;
     float baseGravity;
     bool isDragging;
     Vector2 grabOffset;
@@ -29,6 +30,7 @@ public class Draggable : MonoBehaviour
     {
         cam = Camera.main;
         rb = GetComponent<Rigidbody2D>();
+        cup = GetComponent<Cup>();
         baseGravity = rb.gravityScale;
         rb.collisionDetectionMode = CollisionDetectionMode2D.Continuous;
     }
@@ -84,6 +86,7 @@ public class Draggable : MonoBehaviour
     {
         if (!isDragging) return;
         isDragging = false;
+        if (cup != null) cup.NotifyDropped();
         rb.gravityScale = baseGravity;
         rb.angularVelocity = 0f; // drop the spin, keep the linear momentum
     }

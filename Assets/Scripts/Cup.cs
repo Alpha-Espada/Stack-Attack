@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -6,6 +7,9 @@ using UnityEngine;
 public class Cup : MonoBehaviour
 {
     public static readonly List<Cup> All = new List<Cup>();
+
+    // Any cup hit anything: (cup, impact speed). Feedback plays clacks and shakes the screen from this.
+    public static event Action<Cup, float> OnImpact;
 
     [Tooltip("The solid U-shaped physics collider (NOT the grab trigger). Auto-found if left empty.")]
     public Collider2D body;
@@ -25,6 +29,22 @@ public class Cup : MonoBehaviour
     float restlessTime;
 
     public Collider2D Body => body;
+
+    // Speed bonus: set the first time this cup counts in the pyramid.
+    // If it gets knocked out and put back, it keeps that bonus but never earns a new one.
+    public bool HasBeenPlaced { get; set; }
+    public int SpeedBonus { get; set; }
+
+    // How many times the player has let go of this cup, and when they first did.
+    // Only a cup that counts straight off its FIRST drop can earn a speed bonus.
+    public int DropCount { get; private set; }
+    public float FirstDropTime { get; private set; } = -1f;
+
+    public void NotifyDropped()
+    {
+        DropCount++;
+        if (DropCount == 1) FirstDropTime = Time.time;
+    }
     public bool IsHeld => drag != null && drag.IsDragging;
     public bool IsSettled => stillTime >= settleTime;
     // Upright = Z rotation within tolerance of uprightAngle.
@@ -85,6 +105,9 @@ public class Cup : MonoBehaviour
         enabled = false;                 // OnDisable removes it from Cup.All, so it never scores again
         Destroy(gameObject, lifetime);
     }
+
+    void OnCollisionEnter2D(Collision2D collision) =>
+        OnImpact?.Invoke(this, collision.relativeVelocity.magnitude);
 
     void OnEnable()  => All.Add(this);
     void OnDisable() => All.Remove(this);

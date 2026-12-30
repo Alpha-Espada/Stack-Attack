@@ -10,7 +10,7 @@ public class KillZone : MonoBehaviour
     {
         var rb = other.attachedRigidbody;
         if (rb == null) return;
-        var cup = rb.GetComponent<Cup>();
+        var cup = rb.gameObject.GetComponent<Cup>();
         if (cup != null) Destroy(cup.gameObject);
     }
 }
